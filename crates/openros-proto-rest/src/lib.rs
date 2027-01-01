@@ -249,6 +249,36 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+/// Canonical menu path of a `/rest/...` request: no query string, no `/rest/` prefix, and no
+/// leading, trailing, or repeated slashes.
+///
+/// Authorization and routing must both use this value. If they normalize differently, a request
+/// such as `POST /rest/container/action/` reaches the handler without matching its policy rule.
+fn canonical_menu_path(request_path: &str) -> String {
+    let path_only = request_path.split('?').next().unwrap_or(request_path);
+    path_only
+        .strip_prefix("/rest/")
+        .unwrap_or(path_only)
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// [V-03] Mutating /user, /user/group, raw daemon configs, or the container runtime requires
+/// `policy` (not just `write`). `menu_path` must come from [`canonical_menu_path`].
+fn mutation_requires_policy(menu_path: &str) -> bool {
+    // Compare the decoded form as well, so percent-encoding can never hide a protected menu.
+    let decoded = percent_decode(menu_path);
+    let table = decoded.strip_prefix("generic/").unwrap_or(&decoded);
+    table == "user"
+        || table.starts_with("user/")
+        || matches!(
+            decoded.as_str(),
+            "routing/bird/custom-config" | "tool/proxy-lb/raw-config" | "container/action"
+        )
+}
+
 fn parse_json_map(body: &[u8]) -> Result<BTreeMap<String, String>, ()> {
     if body.is_empty() {
         return Ok(BTreeMap::new());
@@ -835,22 +865,8 @@ fn authorize_rest_request<B: SystemBackend>(
                         &json!({"error": 403, "message": "not enough permissions"}),
                     ));
                 }
-                // [V-03] Mutating /user, /user/group, raw daemon configs, or container runtime
-                // requires `policy` (not just `write`).
-                let rest_sub = req
-                    .path
-                    .split('?')
-                    .next()
-                    .unwrap_or(&req.path)
-                    .trim_start_matches("/rest/");
                 if is_write
-                    && (rest_sub == "user"
-                        || rest_sub.starts_with("user/")
-                        || rest_sub == "generic/user"
-                        || rest_sub.starts_with("generic/user/")
-                        || rest_sub == "routing/bird/custom-config"
-                        || rest_sub == "tool/proxy-lb/raw-config"
-                        || rest_sub == "container/action")
+                    && mutation_requires_policy(&canonical_menu_path(&req.path))
                     && !guard.has_policy(&canonical, Policy::Policy)
                 {
                     return Err(HttpResponse::json(
@@ -983,7 +999,8 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
         );
     }
 
-    let menu_path = path_only.trim_start_matches("/rest/").trim_end_matches('/');
+    let menu_path = canonical_menu_path(&req.path);
+    let menu_path = menu_path.as_str();
 
     // WebFig live overview (identity, safe_mode, resources, and live interface rates)
     if menu_path == "webfig/overview" && req.method == "GET" {
@@ -4687,6 +4704,87 @@ mod tests {
             .find(|r| r.get(".id").map(String::as_str) == Some(id.as_str()))
             .and_then(|r| r.get("owner").cloned());
         assert_eq!(owner_after_patch.as_deref(), Some("noc"));
+    }
+
+    #[test]
+    fn rest_policy_gate_ignores_path_spelling() {
+        let mut eng = Engine::new(MockBackend::new());
+        // Keep the daemon config files of the machine running the tests out of reach.
+        eng.set_files_dir(std::env::temp_dir().join(format!(
+            "openros-rest-policy-path-test-{}",
+            std::process::id()
+        )));
+        eng.execute("/user add name=noc group=write password=nocpw", "admin")
+            .unwrap();
+        eng.execute("/user add name=boss group=full password=bosspw", "admin")
+            .unwrap();
+        let mut auth_store = AuthStore::default();
+        auth_store.sync_from_tables(
+            &eng.backend().list_generic("user/group"),
+            &eng.backend().list_generic("user"),
+        );
+        let engine = Arc::new(Mutex::new(eng));
+        let auth = Arc::new(Mutex::new(auth_store));
+        let send = |user: &str, pass: &str, method: &str, path: &str, body: &str| {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".into(), basic_hdr(user, pass));
+            headers.insert("x-openros-request".into(), "1".into());
+            let req = HttpRequest {
+                method: method.into(),
+                path: path.into(),
+                headers,
+                body: body.as_bytes().to_vec(),
+            };
+            handle_http_request(&req, &engine, &auth).status
+        };
+
+        let cfg = r#"{"content":"raw"}"#;
+        let action = r#"{"action":"start","id":"missing"}"#;
+        let user = r#"{"name":"extra","group":"full","password":"x"}"#;
+        // (method, menu path, body)
+        let protected = [
+            ("POST", "routing/bird/custom-config", cfg),
+            ("POST", "tool/proxy-lb/raw-config", cfg),
+            ("POST", "container/action", action),
+            ("PUT", "generic/user", user),
+            ("DELETE", "user/*1", ""),
+        ];
+        for (method, menu, body) in protected {
+            let doubled = menu.replace('/', "//");
+            let encoded = menu.replace('e', "%65");
+            for path in [
+                format!("/rest/{menu}"),
+                format!("/rest/{menu}/"),
+                format!("/rest/{menu}//"),
+                format!("/rest/{menu}/?x=1"),
+                format!("/rest//{menu}"),
+                format!("/rest/{doubled}"),
+                format!("/rest/{encoded}"),
+            ] {
+                assert!(
+                    mutation_requires_policy(&canonical_menu_path(&path)),
+                    "{path} must be recognized as a `policy` menu"
+                );
+            }
+            // One full request per menu: every request hashes a password, which is slow.
+            let path = format!("/rest/{menu}/");
+            assert_eq!(
+                send("noc", "nocpw", method, &path, body),
+                403,
+                "`write` without `policy` must not reach {method} {path}"
+            );
+        }
+        assert_eq!(
+            send("boss", "bosspw", "PUT", "/rest/generic/user/", user),
+            201,
+            "`policy` must still reach the user table"
+        );
+
+        // Menus that only need `write` keep working.
+        assert!(!mutation_requires_policy("ip/pool"));
+        assert!(!mutation_requires_policy("user-manager/user"));
+        let pool = r#"{"name":"p1","ranges":"10.9.0.2-10.9.0.9"}"#;
+        assert_eq!(send("noc", "nocpw", "PUT", "/rest/ip/pool/", pool), 201);
     }
 
     #[test]
